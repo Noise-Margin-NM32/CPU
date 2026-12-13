@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>NM32 RV32IM CPU – Slides</title>
+<style>
+@page{size:1280px 720px;margin:0}
+*{box-sizing:border-box}
+body{margin:0;background:#e5e7eb;font-family:Segoe UI,Helvetica,Arial,sans-serif;color:#1f2937}
+.slide{width:1280px;height:720px;margin:20px auto;padding:40px 56px;background:#fff;position:relative;overflow:hidden;page-break-after:always}
+h1{margin:0 0 18px;font-size:36px;color:#0369a1;border-bottom:3px solid #0ea5e9;padding-bottom:8px}
+h2{font-size:21px;color:#b45309;margin:0 0 8px}
+.cols{display:flex;gap:28px}.col{flex:1;background:#f1f5f9;border-radius:12px;padding:16px 20px}
+ul{margin:0;padding-left:20px;font-size:16.5px;line-height:1.45}
+li{margin-bottom:4px}
+b{color:#047857}
+table{border-collapse:collapse;width:100%;font-size:16px}
+td,th{padding:6px 10px;border-bottom:1px solid #cbd5e1;text-align:left}th{color:#b45309}
+.todo .col{border-left:5px solid #f472b6}
+.tag{display:inline-block;background:#f472b6;color:#111;border-radius:6px;padding:1px 8px;font-size:13px;margin-left:6px}
+.num{position:absolute;right:30px;bottom:16px;color:#64748b}
+@media print{body{background:none}.slide{margin:0}}
+</style></head><body>
+
+<div class="slide">
+<h1>NM32 RV32IM CPU — Working, Design &amp; Features</h1>
+<div class="cols">
+<div class="col"><h2>How it works</h2><ul>
+<li><b>3-stage pipeline:</b> IF → ID → EX/WB</li>
+<li><b>IF:</b> PC increments or loads branch/jump target; fetch from instruction memory</li>
+<li><b>ID:</b> decode, immediate generation, register read; <b>branches resolved early</b> here</li>
+<li><b>EX/WB:</b> ALU, load/store, write-back to register file</li>
+<li><b>Hazards:</b> operand forwarding + register-file write-through bypass; 1-cycle load-use interlock</li>
+<li><b>Control:</b> not-taken branch = 0 penalty, taken branch/jump = 1-cycle flush</li>
+</ul></div>
+<div class="col"><h2>Design</h2><ul>
+<li><b>Harvard</b> memory: separate instruction and data spaces, accessed over AHB-Lite (HREADY handshake)</li>
+<li>Data RAM with byte / half-word / word access</li>
+<li><b>Decoupled ALU subsystem:</b> single-cycle integer ALU, 2-cycle pipelined multiplier, 32-cycle non-restoring divider (1-cycle fast exits)</li>
+<li>32×32-bit register file, x0 hard-wired to 0, async reset</li>
+<li><b>Native AHB-Lite master</b> interface for SoC bus integration</li>
+</ul></div>
+<div class="col"><h2>Features</h2><ul>
+<li><b>45 instructions:</b> full RV32I (arith, logic, shifts, compares, loads/stores, branches, JAL/JALR, LUI/AUIPC)</li>
+<li><b>RV32M:</b> MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM, REMU</li>
+<li>Self-verifying 45-instruction testbench (Icarus Verilog + GTKWave VCD)</li>
+<li>FFT and stress test programs running on the core</li>
+<li>Cross-compile flow: C, crt0, linker script → hex firmware</li>
+</ul></div>
+</div>
+</div>
+
+<div class="slide">
+<h1>Technical Architecture Specs &amp; Design Challenges</h1>
+<div class="cols">
+<div class="col"><h2>Architecture specs</h2>
+<table>
+<tr><th>Parameter</th><th>Value</th></tr>
+<tr><td>ISA</td><td>RV32IM (45 instructions)</td></tr>
+<tr><td>Data path / registers</td><td>32-bit, 32 × 32-bit GPRs</td></tr>
+<tr><td>Pipeline</td><td>3 stages (IF, ID, EX/WB)</td></tr>
+<tr><td>Memory model</td><td>Harvard, AHB-Lite (HREADY wait states)</td></tr>
+<tr><td>Multiply</td><td>2 cycles, pipelined</td></tr>
+<tr><td>Divide</td><td>32 cycles (non-restoring), fast exits</td></tr>
+<tr><td>Branch penalty</td><td>0 (not taken) / 1 cycle (taken)</td></tr>
+<tr><td>Load-use penalty</td><td>1 bubble</td></tr>
+<tr><td>Bus (target)</td><td>AHB-Lite master (integrated)</td></tr>
+<tr><td>RTL / Verification</td><td>Verilog + SystemVerilog, Icarus</td></tr>
+</table></div>
+<div class="col"><h2>Design challenges</h2><ul>
+<li><b>Data hazards:</b> short pipeline needed forwarding from EX/WB back to ID plus a regfile bypass to avoid stalls</li>
+<li><b>Control hazards:</b> moving branch resolution into ID cuts penalty to 1 cycle, but lengthens the ID critical path</li>
+<li><b>Variable-latency divide:</b> 32-cycle divider must stall the pipeline without corrupting state; fast exits help common cases</li>
+<li><b>AHB-Lite integration:</b> two-phase pipelined bus; a shared instruction/data port causes structural stalls and needs HREADY wait handling</li>
+<li><b>Verification:</b> self-checking tests must cover stalls, bus wait states and hazard corner cases</li>
+<li><b>Legacy migration:</b> evolving an 8-bit educational design into a 32-bit RISC-V core</li>
+</ul></div>
+</div>
+</div>
+
+<div class="slide todo">
+<h1>What Is Left — Roadmap</h1>
+<div class="cols">
+<div class="col"><h2>Simple round-robin CLIC</h2><ul>
+<li>Memory-mapped (AHB) interrupt controller with per-source enable, pending and priority/level registers</li>
+<li><b>Round-robin arbitration</b> among pending, enabled sources of equal priority for fairness</li>
+<li>Drives a single machine external-interrupt line plus the winning interrupt ID to the core</li>
+<li>Core takes the interrupt at an instruction boundary: flush, save <b>mepc/mcause</b>, jump to <b>mtvec</b></li>
+<li>Claim / complete handshake; <code>mret</code> returns</li>
+</ul></div>
+<div class="col"><h2>Debug module</h2><ul>
+<li>Modelled on the <b>PULP riscv-dbg</b> module by Florian Zaruba</li>
+<li>JTAG transport (DTM) &rarr; Debug Module over the RISC-V Debug Spec 0.13 DMI</li>
+<li>Halt / resume / single-step, abstract register access, system bus access (via AHB)</li>
+<li>Program buffer and debug ROM; <code>ebreak</code> enters debug mode</li>
+<li>Debug CSRs (dcsr, dpc, dscratch) and a pipeline halt request</li>
+</ul></div>
+<div class="col"><h2>Machine-mode privilege</h2><ul>
+<li><b>M-mode only</b> implementation</li>
+<li>CSR file: mstatus, mtvec, mepc, mcause, mtval, mie, mip, mscratch</li>
+<li>Synchronous traps: illegal instruction, misaligned access, <code>ecall</code>, <code>ebreak</code></li>
+<li>CSR instructions (CSRRW/S/C and immediate forms) and <code>mret</code></li>
+<li>Foundation for CLIC interrupts and debug entry</li>
+</ul></div>
+</div>
+</div>
+</body></html>

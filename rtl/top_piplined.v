@@ -32,7 +32,12 @@ module top_piplined #(
     input  wire                   data_hgrant,
     input  wire                   data_hready,
     input  wire [DATA_WIDTH-1:0]  data_hrdata,
-    input  wire                   data_hresp
+    input  wire                   data_hresp,
+
+    // =========================================================================
+    // Interrupt Interface (Connected to clic_ahb.irq_valid_o)
+    // =========================================================================
+    input  wire                   irq_external_i
 );
 
     // Static AHB-Lite Instruction Port Tie-offs
@@ -54,6 +59,8 @@ module top_piplined #(
     wire        insert_bubble;
     wire        freeze_all;
     wire        stall_stage1_2;
+    wire        trap_redirect;
+    wire [31:0] trap_target;
 
     program_counter pc_inst (
         .clk(clk),
@@ -61,6 +68,8 @@ module top_piplined #(
         .en(pc_enable),
         .jump(branch_taken || jump),
         .d_in(branch_target),
+        .trap_jump(trap_redirect),
+        .trap_target(trap_target),
         .halt(!pc_enable),
         .pc(pc)
     );
@@ -93,7 +102,13 @@ module top_piplined #(
             if_id_pc     <= 32'h00000000;
             if_id_instr  <= 32'h00000013; // NOP (ADDI x0, x0, 0)
         end else if (instr_hready) begin
-            if (!stall_stage1_2) begin
+            if (trap_redirect) begin
+                if_id_instr <= 32'h00000013; // Flush pipeline on trap or MRET
+                if_id_pc    <= trap_target;
+                fetch_pc    <= trap_target;
+                fetch_valid <= 1'b0;
+                skid_valid  <= 1'b0;
+            end else if (!stall_stage1_2) begin
                 if (branch_taken || jump) begin
                     if_id_instr <= 32'h00000013; // Flush wrong-path instruction to NOP
                     if_id_pc    <= branch_target;
@@ -143,6 +158,15 @@ module top_piplined #(
     wire        alu_en;
     wire [3:0]  instr_type;
     wire [2:0]  load_size;
+    wire        csr_en;
+    wire        csr_we;
+    wire [2:0]  csr_op;
+    wire        csr_imm_en;
+    wire [11:0] csr_addr;
+    wire        is_ecall;
+    wire        is_ebreak;
+    wire        is_mret;
+    wire        illegal_instr;
 
     control_unit cu (
         .instr(if_id_instr),
@@ -155,7 +179,16 @@ module top_piplined #(
         .imm(imm),
         .alu_en(alu_en),
         .instr_type(instr_type),
-        .load_size(load_size)
+        .load_size(load_size),
+        .csr_en(csr_en),
+        .csr_we(csr_we),
+        .csr_op(csr_op),
+        .csr_imm_en(csr_imm_en),
+        .csr_addr(csr_addr),
+        .is_ecall(is_ecall),
+        .is_ebreak(is_ebreak),
+        .is_mret(is_mret),
+        .illegal_instr(illegal_instr)
     );
 
     // Register File & Stage 3 Writeback Connections
@@ -251,6 +284,57 @@ module top_piplined #(
                            (pc + 4);
 
     // =========================================================================
+    // CSR Unit & Trap / Interrupt Controller (CLIC External IRQ + MRET)
+    // =========================================================================
+    wire [31:0] csr_rdata;
+    wire        mstatus_mie;
+    wire        mie_meie;
+    wire [31:0] mtvec_out;
+    wire [31:0] mepc_out;
+
+    wire trap_safe_stall = freeze_all || stall_alu_busy || stall_imem;
+    wire ext_irq_take    = mstatus_mie && mie_meie && irq_external_i;
+    wire sync_trap       = is_ecall || is_ebreak || illegal_instr;
+
+    wire trap_enter      = !trap_safe_stall && (ext_irq_take || sync_trap);
+    wire mret_exec       = !trap_safe_stall && !ext_irq_take && is_mret;
+    assign trap_redirect = trap_enter || mret_exec;
+
+    wire [31:0] trap_cause = ext_irq_take ? 32'h8000_000B :
+                             is_ecall     ? 32'd11 :
+                             is_ebreak    ? 32'd3 :
+                                            32'd2;
+
+    wire [31:0] trap_val   = (illegal_instr && !ext_irq_take) ? if_id_instr : 32'h0000_0000;
+
+    assign trap_target     = mret_exec ? mepc_out :
+                             (ext_irq_take && (mtvec_out[1:0] == 2'b01)) ? ({mtvec_out[31:2], 2'b00} + 32'd44) :
+                                                                           {mtvec_out[31:2], 2'b00};
+
+    wire [31:0] csr_wdata  = csr_imm_en ? {27'b0, if_id_instr[19:15]} : fwd_data_a;
+
+    csr_unit csr_inst (
+        .clk(clk),
+        .rstn(rstn),
+        .csr_en(csr_en && !stall_stage1_2 && !trap_enter),
+        .csr_we(csr_we),
+        .csr_op(csr_op),
+        .csr_addr(csr_addr),
+        .csr_wdata(csr_wdata),
+        .csr_rdata(csr_rdata),
+        .irq_external_i(irq_external_i),
+        .trap_enter(trap_enter),
+        .trap_pc(if_id_pc),
+        .trap_cause(trap_cause),
+        .trap_val(trap_val),
+        .mret_exec(mret_exec),
+        .mstatus_mie(mstatus_mie),
+        .mie_meie(mie_meie),
+        .mtvec_out(mtvec_out),
+        .mepc_out(mepc_out)
+    );
+
+    // =========================================================================
     // Hazard Detection, Scoreboard & Stall Control
     // =========================================================================
     wire stall_alu_busy = alu_busy;
@@ -263,7 +347,7 @@ module top_piplined #(
 
     assign freeze_all     = stall_dmem;
     assign stall_stage1_2 = freeze_all || stall_alu_busy || stall_load_use || stall_imem;
-    assign insert_bubble  = stall_alu_busy || stall_load_use;
+    assign insert_bubble  = stall_alu_busy || stall_load_use || trap_redirect;
 
     assign pc_enable      = !stall_stage1_2;
     assign if_id_enable   = !stall_stage1_2;
@@ -292,7 +376,7 @@ module top_piplined #(
             ex_mem_load_size  <= 3'd0;
         end else begin
             // Normal advance from Stage 2 to Stage 3
-            ex_mem_alu_result <= alu_result;
+            ex_mem_alu_result <= csr_en ? csr_rdata : alu_result;
             ex_mem_write_data <= fwd_data_b; // Store data (forwarded)
             ex_mem_write_reg  <= write_reg;
             ex_mem_en_write   <= en_write;

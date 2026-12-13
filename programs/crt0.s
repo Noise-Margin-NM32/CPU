@@ -2,8 +2,8 @@
 .global _start
 
 _start:
-    # Initialize stack pointer to the top of data RAM (1024 bytes = 0x400)
-    li sp, 1024
+    # Initialize stack pointer to the top of data RAM (16384 bytes = 0x4000)
+    li sp, 16384
     
     # Call the main function of the C program
     call main

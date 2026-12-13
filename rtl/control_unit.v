@@ -13,21 +13,41 @@ module control_unit (
     output reg  [19:0] imm,
     output reg         alu_en,
     output reg  [3:0]  instr_type,
-    output reg  [2:0]  load_size
+    output reg  [2:0]  load_size,
+
+    // SYSTEM / CSR / Trap Decode Outputs
+    output reg         csr_en,
+    output reg         csr_we,
+    output reg  [2:0]  csr_op,
+    output reg         csr_imm_en,
+    output reg  [11:0] csr_addr,
+    output reg         is_ecall,
+    output reg         is_ebreak,
+    output reg         is_mret,
+    output reg         illegal_instr
 );
 
     always @(*) begin
         // Defaults
-        reg_sel_a  = 5'd0;
-        reg_sel_b  = 5'd0;
-        write_reg  = 5'd0;
-        en_write   = 1'b0;
-        write_en   = 1'b0;
-        alu_op     = 5'b00000;
-        imm        = 20'h00000;
-        alu_en     = 1'b0;
-        instr_type = 4'b0000;
-        load_size  = 3'b000;
+        reg_sel_a     = 5'd0;
+        reg_sel_b     = 5'd0;
+        write_reg     = 5'd0;
+        en_write      = 1'b0;
+        write_en      = 1'b0;
+        alu_op        = 5'b00000;
+        imm           = 20'h00000;
+        alu_en        = 1'b0;
+        instr_type    = 4'b0000;
+        load_size     = 3'b000;
+        csr_en        = 1'b0;
+        csr_we        = 1'b0;
+        csr_op        = 3'b000;
+        csr_imm_en    = 1'b0;
+        csr_addr      = 12'h000;
+        is_ecall      = 1'b0;
+        is_ebreak     = 1'b0;
+        is_mret       = 1'b0;
+        illegal_instr = 1'b0;
 
         case (instr[6:0])
             7'b0110011: begin // R-type + M-extension
@@ -230,6 +250,35 @@ module control_unit (
                 alu_op     = 5'b00000;
                 instr_type = 4'b1001;
                 imm        = {{8{instr[31]}}, instr[31:20]};
+            end
+
+            7'b1110011: begin // SYSTEM (CSR & Privileged Instructions)
+                csr_op   = instr[14:12];
+                csr_addr = instr[31:20];
+                if (instr[14:12] == 3'b000) begin
+                    if (instr[19:15] == 5'd0 && instr[11:7] == 5'd0) begin
+                        case (instr[31:20])
+                            12'h000: is_ecall  = 1'b1; // ECALL
+                            12'h001: is_ebreak = 1'b1; // EBREAK
+                            12'h302: is_mret   = 1'b1; // MRET
+                            12'h105: ;                 // WFI (NOP)
+                            default: illegal_instr = 1'b1;
+                        endcase
+                    end else begin
+                        illegal_instr = 1'b1;
+                    end
+                end else if (instr[14:12] != 3'b100) begin
+                    // CSRRW (001), CSRRS (010), CSRRC (011), CSRRWI (101), CSRRSI (110), CSRRCI (111)
+                    csr_en     = 1'b1;
+                    csr_imm_en = instr[14];
+                    reg_sel_a  = instr[14] ? 5'd0 : instr[19:15];
+                    write_reg  = instr[11:7];
+                    en_write   = (instr[11:7] != 5'd0);
+                    // CSRRS/CSRRC/CSRRSI/CSRRCI do not write if rs1/zimm == 0
+                    csr_we     = (instr[13:12] == 2'b01) || (instr[19:15] != 5'd0);
+                end else begin
+                    illegal_instr = 1'b1;
+                end
             end
 
             default: begin

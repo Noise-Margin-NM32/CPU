@@ -20,10 +20,12 @@ iverilog -g2012 -o "$SIM_OUT" \
     "$RTL_DIR"/divider.sv \
     "$RTL_DIR"/alu.sv \
     "$RTL_DIR"/control_unit.v \
+    "$RTL_DIR"/csr_unit.v \
     "$RTL_DIR"/data_mem.v \
     "$RTL_DIR"/instruction_mem.v \
     "$RTL_DIR"/program_counter.v \
     "$RTL_DIR"/register_file.v \
+    "$RTL_DIR"/soc/clic_ahb.v \
     "$RTL_DIR"/top_piplined.v \
     top_tb.v
 

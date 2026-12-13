@@ -6,6 +6,8 @@ A fully functional **32-bit CPU** implemented in Verilog, featuring a **3-stage 
 
 ## Architecture Overview
 
+![NM32 RV32IM CPU Microarchitecture Diagram](docs/cpu_microarchitecture.png)
+
 ```
                     ┌──────────────────────────────────────────────┐
                     │               top_piplined.v                 │
@@ -126,14 +128,16 @@ gtkwave cpu_sim.vcd &
 
 ## Design and Hazard Notes
 
-* **Harvard Architecture**: Instruction memory (ROM) and data memory (RAM) exist in separate address spaces. Instruction ROM reads instructions as 32-bit words, while Data RAM supports byte, half-word, and word reads and writes.
+* **Datasheet & Specification**: Full engineering specifications, ALU microarchitecture details, and the silicon roadmap (Native AHB-Lite, JTAG v0.13, and CLIC) are documented in [`docs/NM32_CPU_Datasheet_Specification.pdf`](docs/NM32_CPU_Datasheet_Specification.pdf).
+* **Harvard Architecture**: Instruction memory (ROM) and data memory (RAM) exist in separate address spaces with synchronous handshaking (`valid`/`ready`). Data RAM supports byte, half-word, and word reads and writes with hardware alignment.
 * **Data Hazards (RAW)**:
-  * Since the register file write happens synchronously on the rising clock edge at the end of the EX/WB stage and register reads happen asynchronously during the ID stage, a 1-cycle data hazard exists.
-  * **Resolution**: Software/toolchains must insert **1 NOP** instruction between any instruction writing to a register and a subsequent instruction reading from that same register.
-* **Control Hazards**:
-  * Jumps and taken branches take two clock cycles to resolve target addresses and PC updates in the EX/WB stage.
-  * **Resolution**: The hardware automatically flushes the pipeline registers (clearing the `if_id_instr` register to NOPs) when `branch_taken` or `jump` is asserted. There is a **2-cycle branch penalty**, but no compiler-inserted NOPs are required after branches/jumps.
-* **Reset**: All internal pipeline registers, PC, and general-purpose registers (except `x0`) are cleared asynchronously when `rst = 0`.
+  * **Resolution**: The CPU incorporates **Hardware Operand Forwarding** (Stage 3 MEM/WB $\to$ Stage 2 ID/EX) and an internal **Register File Write-Through Combinational Bypass**. ALU-to-ALU dependencies resolve with **0 stall cycles** (no compiler NOPs needed).
+  * **Load-Use Hazards**: Handled automatically by the hardware interlock unit, stalling PC/Fetch for 1 cycle and injecting a single bubble into EX/MEM.
+* **Control Hazards & Early Branch Resolution**:
+  * Branch condition evaluation and target address calculations occur early in **Stage 2 (ID/EX)**.
+  * **Resolution**: Not-taken branches incur **0 penalty cycles**. Taken branches and jumps incur a minimal **1-cycle flush penalty** (only the wrong-path instruction in `if_id_instr` is cleared to a NOP).
+* **Decoupled ALU Subsystem**: Single-cycle Integer ALU (`alu_int.sv`), 2-cycle pipelined Multiplier (`multiplier.sv`), and 32-cycle Non-Restoring Divider (`divider.sv`) with **1-cycle fast exits** for divide-by-zero (`B == 0`) and signed overflow (`INT_MIN / -1`).
+* **Reset**: All internal pipeline registers, PC, and general-purpose registers (except `x0`) are cleared asynchronously when `rstn = 0`.
 
 ---
 

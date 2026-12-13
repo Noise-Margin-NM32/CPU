@@ -1,8 +1,8 @@
 `timescale 1ns/1ps
 module top_tb();
     reg clk, rstn;
-    reg test_status [1:45];
-    string test_names [1:45];
+    reg test_status [1:53];
+    string test_names [1:53];
     
     integer idx;
     initial begin
@@ -51,8 +51,16 @@ module top_tb();
         test_names[43] = "DIVU";
         test_names[44] = "REM";
         test_names[45] = "REMU";
+        test_names[46] = "CSRRW";
+        test_names[47] = "CSRRS";
+        test_names[48] = "CSRRC";
+        test_names[49] = "CSRRWI";
+        test_names[50] = "CSRRSI";
+        test_names[51] = "CSRRCI";
+        test_names[52] = "ECALL + MRET";
+        test_names[53] = "CLIC AHB Interrupt";
         
-        for (idx = 1; idx <= 45; idx = idx + 1) begin
+        for (idx = 1; idx <= 53; idx = idx + 1) begin
             test_status[idx] = 1'b0;
         end
     end
@@ -82,6 +90,29 @@ module top_tb();
     wire [31:0] data_hrdata;
     wire        data_hresp;
 
+    // CLIC Signals & AHB Decoder
+    reg  [15:0] clic_intr_src;
+    wire        clic_irq_valid;
+    wire [3:0]  clic_irq_id;
+    wire [2:0]  clic_irq_level;
+
+    wire        clic_sel = (data_haddr[31:12] == 20'h70000);
+    reg         clic_sel_d;
+    wire        mem_hready, clic_hready;
+    wire [31:0] mem_hrdata, clic_hrdata;
+    wire        mem_hresp,  clic_hresp;
+
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn)
+            clic_sel_d <= 1'b0;
+        else if (data_hready)
+            clic_sel_d <= clic_sel && (data_htrans == 2'b10);
+    end
+
+    assign data_hready = clic_sel_d ? clic_hready : mem_hready;
+    assign data_hrdata = clic_sel_d ? clic_hrdata : mem_hrdata;
+    assign data_hresp  = clic_sel_d ? clic_hresp  : mem_hresp;
+
     top_piplined uut (
         .clk(clk),
         .rstn(rstn),
@@ -102,7 +133,8 @@ module top_tb();
         .data_hgrant(data_hgrant),
         .data_hready(data_hready),
         .data_hrdata(data_hrdata),
-        .data_hresp(data_hresp)
+        .data_hresp(data_hresp),
+        .irq_external_i(clic_irq_valid)
     );
 
     instruction_mem ROM (
@@ -123,14 +155,32 @@ module top_tb();
         .HCLK(clk),
         .HRESETn(rstn),
         .HADDR(data_haddr),
-        .HTRANS(data_htrans),
+        .HTRANS(clic_sel ? 2'b00 : data_htrans),
         .HWRITE(data_hwrite),
         .HSIZE(data_hsize),
         .HWDATA(data_hwdata),
         .HREADY(data_hready),
-        .HREADYOUT(data_hready),
-        .HRDATA(data_hrdata),
-        .HRESP(data_hresp)
+        .HREADYOUT(mem_hready),
+        .HRDATA(mem_hrdata),
+        .HRESP(mem_hresp)
+    );
+
+    clic_ahb clic_inst (
+        .hclk(clk),
+        .hresetn(rstn),
+        .hsel_i(clic_sel),
+        .haddr_i(data_haddr),
+        .htrans_i(data_htrans),
+        .hwrite_i(data_hwrite),
+        .hsize_i(data_hsize),
+        .hwdata_i(data_hwdata),
+        .hready_o(clic_hready),
+        .hrdata_o(clic_hrdata),
+        .hresp_o(clic_hresp),
+        .intr_src_i(clic_intr_src),
+        .irq_valid_o(clic_irq_valid),
+        .irq_id_o(clic_irq_id),
+        .irq_level_o(clic_irq_level)
     );
 
     always #5 clk = ~clk;
@@ -139,7 +189,7 @@ module top_tb();
     reg [31:0] reg_snap [1:31];
 
     initial begin
-        clk = 0; rstn = 0;
+        clk = 0; rstn = 0; clic_intr_src = 16'h0000;
         repeat(1) @(negedge clk);
         rstn = 1; // Release reset
         #1;
@@ -293,8 +343,58 @@ module top_tb();
         // Test 45: REMU x12, x1, x2 -> 7 % 3 = 1
         ROM.rom[84] = 32'h0220F633;
 
-        // Halt instruction at index 85 (jump to self)
-        ROM.rom[85] = 32'h0000006F; // j . (jal x0, 0)
+        // ===== CSR, Trap & CLIC Interrupt Tests (Tests 46-53) =====
+        // Starting at index 85 (PC = 0x154). Note: x1 = 7, x2 = 3.
+        ROM.rom[85]  = 32'h340096F3; // csrrw  x13, mscratch, x1  (x13=0, mscratch=7)
+        ROM.rom[86]  = 32'h34011773; // csrrw  x14, mscratch, x2  (x14=7, mscratch=3)
+        ROM.rom[87]  = 32'h3400A7F3; // csrrs  x15, mscratch, x1  (x15=3, mscratch=7)
+        ROM.rom[88]  = 32'h34013873; // csrrc  x16, mscratch, x2  (x16=7, mscratch=4)
+        ROM.rom[89]  = 32'h3407D8F3; // csrrwi x17, mscratch, 15  (x17=4, mscratch=15)
+        ROM.rom[90]  = 32'h34086973; // csrrsi x18, mscratch, 16  (x18=15, mscratch=31)
+        ROM.rom[91]  = 32'h3402F9F3; // csrrci x19, mscratch, 5   (x19=31, mscratch=26)
+
+        // Test 52: ECALL + MRET (mtvec = 0x200 = ROM.rom[128])
+        ROM.rom[92]  = 32'h20000A13; // addi   x20, x0, 0x200
+        ROM.rom[93]  = 32'h305A1073; // csrrw  x0, mtvec, x20
+        ROM.rom[94]  = 32'h00000073; // ecall
+        ROM.rom[95]  = 32'h12345AB7; // lui    x21, 0x12345
+        ROM.rom[96]  = 32'h678A8A93; // addi   x21, x21, 0x678 (x21 = 0x12345678)
+
+        // Test 53: CLIC AHB Interrupt (mtvec = 0x300 = ROM.rom[192])
+        ROM.rom[97]  = 32'h30000C13; // addi   x24, x0, 0x300
+        ROM.rom[98]  = 32'h305C1073; // csrrw  x0, mtvec, x24
+        ROM.rom[99]  = 32'h70000C37; // lui    x24, 0x70000
+        ROM.rom[100] = 32'h00500D93; // addi   x27, x0, 5
+        ROM.rom[101] = 32'h01BC2623; // sw     x27, 0x0C(x24)  (PRIO[3] = 5)
+        ROM.rom[102] = 32'h00800D93; // addi   x27, x0, 8
+        ROM.rom[103] = 32'h09BC2223; // sw     x27, 0x84(x24)  (IE = 1<<3)
+        ROM.rom[104] = 32'h00200D93; // addi   x27, x0, 2
+        ROM.rom[105] = 32'h09BC2423; // sw     x27, 0x88(x24)  (THRESHOLD = 2)
+        ROM.rom[106] = 32'h00001DB7; // lui    x27, 0x1
+        ROM.rom[107] = 32'h800D8D93; // addi   x27, x27, -2048 (x27 = 0x800 = MEIE)
+        ROM.rom[108] = 32'h304DA073; // csrrs  x0, mie, x27
+        ROM.rom[109] = 32'h30046073; // csrrsi x0, mstatus, 8  (MIE = 1)
+        ROM.rom[110] = 32'h00000C93; // addi   x25, x0, 0
+        // wait_irq @ index 111 (PC = 0x1BC):
+        ROM.rom[111] = 32'h000C8063; // beq    x25, x0, 0      (wait_irq)
+        ROM.rom[112] = 32'hBEEF0D37; // lui    x26, 0xBEEF0
+        ROM.rom[113] = 32'h001D0D13; // addi   x26, x26, 1     (x26 = 0xBEEF0001)
+        // Halt @ index 114
+        ROM.rom[114] = 32'h0000006F; // j .
+
+        // ECALL Handler @ 0x200 (ROM.rom[128..132])
+        ROM.rom[128] = 32'h34202A73; // csrrs  x20, mcause, x0
+        ROM.rom[129] = 32'h34102E73; // csrrs  x28, mepc, x0
+        ROM.rom[130] = 32'h004E0E13; // addi   x28, x28, 4
+        ROM.rom[131] = 32'h341E1073; // csrrw  x0, mepc, x28
+        ROM.rom[132] = 32'h30200073; // mret
+
+        // CLIC ISR @ 0x300 (ROM.rom[192..196])
+        ROM.rom[192] = 32'h34202B73; // csrrs  x22, mcause, x0
+        ROM.rom[193] = 32'h080C2B83; // lw     x23, 0x80(x24)  (read IP)
+        ROM.rom[194] = 32'h080C2023; // sw     x0,  0x80(x24)  (clear IP)
+        ROM.rom[195] = 32'h00100C93; // addi   x25, x0, 1
+        ROM.rom[196] = 32'h30200073; // mret
 
         // Wait until Phase 1 instructions (up to JALR at PC=288) execute
         wait(uut.pc == 32'd292);
@@ -304,8 +404,16 @@ module top_tb();
             reg_snap[idx] = uut.reg_file.registers[idx];
         end
 
-        // Wait until all M-extension instructions complete (including 32-cycle dividers)
+        // Wait until M-extension, CSR, and ECALL tests reach wait_irq (PC = 0x1BC)
         #3000;
+        // Pulse CLIC source 3 for 2 cycles
+        @(negedge clk);
+        clic_intr_src = 16'h0008;
+        repeat(2) @(negedge clk);
+        clic_intr_src = 16'h0000;
+
+        // Wait for CLIC ISR + MRET + post-ISR instruction to complete
+        #500;
 
         $display("====================");
         $display("Begin Verification");
@@ -855,21 +963,123 @@ module top_tb();
         $display("Expected: 0x00000001, Got: 0x%h", uut.reg_file.registers[12]);
         $display("--------------------");
 
+        // ===== CSR, Trap & CLIC Verification =====
+
+        // Test 46: CSRRW (x13=0, x14=7)
+        if (uut.reg_file.registers[13] == 32'h00000000 && uut.reg_file.registers[14] == 32'h00000007) begin
+            $display("Test 46 Passed: CSRRW");
+            passed_tests = passed_tests + 1;
+            test_status[46] = 1'b1;
+        end else begin
+            $display("Test 46 Failed: CSRRW");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected x13=0, x14=7, Got: x13=0x%h, x14=0x%h", uut.reg_file.registers[13], uut.reg_file.registers[14]);
+        $display("--------------------");
+
+        // Test 47: CSRRS (x15=3)
+        if (uut.reg_file.registers[15] == 32'h00000003) begin
+            $display("Test 47 Passed: CSRRS");
+            passed_tests = passed_tests + 1;
+            test_status[47] = 1'b1;
+        end else begin
+            $display("Test 47 Failed: CSRRS");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected: 0x00000003, Got: 0x%h", uut.reg_file.registers[15]);
+        $display("--------------------");
+
+        // Test 48: CSRRC (x16=7)
+        if (uut.reg_file.registers[16] == 32'h00000007) begin
+            $display("Test 48 Passed: CSRRC");
+            passed_tests = passed_tests + 1;
+            test_status[48] = 1'b1;
+        end else begin
+            $display("Test 48 Failed: CSRRC");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected: 0x00000007, Got: 0x%h", uut.reg_file.registers[16]);
+        $display("--------------------");
+
+        // Test 49: CSRRWI (x17=4)
+        if (uut.reg_file.registers[17] == 32'h00000004) begin
+            $display("Test 49 Passed: CSRRWI");
+            passed_tests = passed_tests + 1;
+            test_status[49] = 1'b1;
+        end else begin
+            $display("Test 49 Failed: CSRRWI");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected: 0x00000004, Got: 0x%h", uut.reg_file.registers[17]);
+        $display("--------------------");
+
+        // Test 50: CSRRSI (x18=15)
+        if (uut.reg_file.registers[18] == 32'h0000000F) begin
+            $display("Test 50 Passed: CSRRSI");
+            passed_tests = passed_tests + 1;
+            test_status[50] = 1'b1;
+        end else begin
+            $display("Test 50 Failed: CSRRSI");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected: 0x0000000F, Got: 0x%h", uut.reg_file.registers[18]);
+        $display("--------------------");
+
+        // Test 51: CSRRCI (x19=31)
+        if (uut.reg_file.registers[19] == 32'h0000001F) begin
+            $display("Test 51 Passed: CSRRCI");
+            passed_tests = passed_tests + 1;
+            test_status[51] = 1'b1;
+        end else begin
+            $display("Test 51 Failed: CSRRCI");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected: 0x0000001F, Got: 0x%h", uut.reg_file.registers[19]);
+        $display("--------------------");
+
+        // Test 52: ECALL + MRET (x20=11, x21=0x12345678)
+        if (uut.reg_file.registers[20] == 32'h0000000B && uut.reg_file.registers[21] == 32'h12345678) begin
+            $display("Test 52 Passed: ECALL + MRET");
+            passed_tests = passed_tests + 1;
+            test_status[52] = 1'b1;
+        end else begin
+            $display("Test 52 Failed: ECALL + MRET");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected x20=0xB, x21=0x12345678, Got: x20=0x%h, x21=0x%h", uut.reg_file.registers[20], uut.reg_file.registers[21]);
+        $display("--------------------");
+
+        // Test 53: CLIC AHB Interrupt (x22=0x8000000B, x23=0x8, x25=1, x26=0xBEEF0001)
+        if (uut.reg_file.registers[22] == 32'h8000000B &&
+            uut.reg_file.registers[23] == 32'h00000008 &&
+            uut.reg_file.registers[25] == 32'h00000001 &&
+            uut.reg_file.registers[26] == 32'hBEEF0001) begin
+            $display("Test 53 Passed: CLIC AHB Interrupt");
+            passed_tests = passed_tests + 1;
+            test_status[53] = 1'b1;
+        end else begin
+            $display("Test 53 Failed: CLIC AHB Interrupt");
+            failed_tests = failed_tests + 1;
+        end
+        $display("Expected mcause=0x8000000B, IP=0x8, x25=1, x26=0xBEEF0001 | Got: mcause=0x%h, IP=0x%h, x25=0x%h, x26=0x%h",
+                 uut.reg_file.registers[22], uut.reg_file.registers[23], uut.reg_file.registers[25], uut.reg_file.registers[26]);
+        $display("--------------------");
+
         $display("====================");
         $display("Final Results");
         $display("====================");
-        $display("Passed: %0d / 45", passed_tests);
-        $display("Failed: %0d / 45", failed_tests);
+        $display("Passed: %0d / 53", passed_tests);
+        $display("Failed: %0d / 53", failed_tests);
         $display("");
         $display("--- Passed Tests ---");
-        for (idx = 1; idx <= 45; idx = idx + 1) begin
+        for (idx = 1; idx <= 53; idx = idx + 1) begin
             if (test_status[idx] == 1'b1) begin
                 $display("  - Test %0d: %s", idx, test_names[idx]);
             end
         end
         $display("");
         $display("--- Failed Tests ---");
-        for (idx = 1; idx <= 45; idx = idx + 1) begin
+        for (idx = 1; idx <= 53; idx = idx + 1) begin
             if (test_status[idx] == 1'b0) begin
                 $display("  - Test %0d: %s", idx, test_names[idx]);
             end

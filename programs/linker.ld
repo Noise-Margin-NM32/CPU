@@ -1,7 +1,7 @@
 MEMORY
 {
-    ROM (rx)  : ORIGIN = 0x00000000, LENGTH = 1K   /* 256 instruction words (1024 bytes) */
-    RAM (w)   : ORIGIN = 0x00000000, LENGTH = 1K   /* 256 data words (1024 bytes) */
+    ROM (rx)  : ORIGIN = 0x00000000, LENGTH = 16K   /* 4096 instruction words (16384 bytes) */
+    RAM (w)   : ORIGIN = 0x00000000, LENGTH = 16K   /* 4096 data words (16384 bytes) */
 }
 
 SECTIONS
@@ -13,6 +13,13 @@ SECTIONS
         *(.text.*)
     } > ROM
 
+    /* Uninitialized variables (like our mem array) map to start of RAM */
+    .bss : {
+        *(.bss)
+        *(.bss.*)
+        *(COMMON)
+    } > RAM
+
     /* Data and Read-Only Constants map to Data RAM */
     .data : {
         *(.data)
@@ -20,11 +27,4 @@ SECTIONS
         *(.rodata)
         *(.rodata.*)
     } > RAM AT > ROM
-
-    /* Uninitialized variables (like our mem array) map to RAM */
-    .bss : {
-        *(.bss)
-        *(.bss.*)
-        *(COMMON)
-    } > RAM
 }

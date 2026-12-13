@@ -43,7 +43,8 @@ module tb_c();
         .data_hgrant(data_hgrant),
         .data_hready(data_hready),
         .data_hrdata(data_hrdata),
-        .data_hresp(data_hresp)
+        .data_hresp(data_hresp),
+        .irq_external_i(1'b0)
     );
 
     instruction_mem #(
