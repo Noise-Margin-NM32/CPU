@@ -1,7 +1,9 @@
 `timescale 1ns/1ps
 `default_nettype wire
 
-module program_counter (
+module program_counter #(
+    parameter [31:0] RESET_PC = 32'h00000000
+)(
     input  wire        clk,
     input  wire        rstn,
     input  wire        en,          // Clock enable (pc_enable from stall unit)
@@ -15,7 +17,7 @@ module program_counter (
 
     always @(posedge clk or negedge rstn) begin
         if (!rstn) begin
-            pc <= 32'h00000000;
+            pc <= RESET_PC;
         end else if (trap_jump) begin
             pc <= trap_target;
         end else if (jump && !halt) begin

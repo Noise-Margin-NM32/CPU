@@ -10,7 +10,8 @@ module multiplier (
     input  wire [4:0]  alu_op,       // 5'b01010=MUL, 5'b01011=MULH, 5'b01100=MULHSU, 5'b01101=MULHU
     output wire [31:0] result,
     output wire        busy,
-    output wire        done
+    output wire        done,
+    output wire        inflight      // op started and not yet retired (state != IDLE)
 );
 
     wire is_mul_op = mul_en && (alu_op >= 5'b01010 && alu_op <= 5'b01101);
@@ -27,6 +28,7 @@ module multiplier (
 
     assign busy = (state == M_PIPE) || (state == M_IDLE && is_mul_op);
     assign done = (state == M_DONE);
+    assign inflight = (state != M_IDLE);
 
     // Output is driven continuously from product based on saved_op
     assign result = (saved_op == 5'b01010) ? product[31:0] : product[63:32];

@@ -24,6 +24,7 @@ module control_unit (
     output reg         is_ecall,
     output reg         is_ebreak,
     output reg         is_mret,
+    output reg         is_dret,
     output reg         illegal_instr
 );
 
@@ -47,6 +48,7 @@ module control_unit (
         is_ecall      = 1'b0;
         is_ebreak     = 1'b0;
         is_mret       = 1'b0;
+        is_dret       = 1'b0;
         illegal_instr = 1'b0;
 
         case (instr[6:0])
@@ -261,6 +263,7 @@ module control_unit (
                             12'h000: is_ecall  = 1'b1; // ECALL
                             12'h001: is_ebreak = 1'b1; // EBREAK
                             12'h302: is_mret   = 1'b1; // MRET
+                            12'h7B2: is_dret   = 1'b1; // DRET (legal only in debug mode)
                             12'h105: ;                 // WFI (NOP)
                             default: illegal_instr = 1'b1;
                         endcase

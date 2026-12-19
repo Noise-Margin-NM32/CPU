@@ -6,19 +6,30 @@
 //           presents the highest-priority pending source to the CPU.
 // Clocks  : hclk (system clk). Zero wait states, always OKAY.
 //
-// Register map (byte offset from 0x7000_0000):
-//   0x00-0x3C  PRIO[n]    3-bit priority of source n (0 = never fires,
-//                         because it must exceed THRESHOLD)
+// Register map (byte offset from 0x7000_0000), WORD ACCESSES ONLY
+// (hsize and byte lanes are ignored; use 32-bit LW/SW):
+//   0x00-0x3C  PRIO[n]    3-bit priority of source n. Resets to 0, so
+//                         firmware MUST set PRIO > THRESHOLD for a source
+//                         to ever fire.
 //   0x80       IP         pending bits. Sticky: set by any high input.
 //                         Write: IP <= (IP & wdata) | inputs, i.e. write 0
-//                         to a bit to clear it.
-//   0x84       IE         enable mask (R/W)
-//   0x88       THRESHOLD  only priorities > THRESHOLD reach the CPU (R/W)
+//                         to a bit to clear it. Hardware set wins over a
+//                         same-cycle software clear, so a level-type source
+//                         that is still asserted re-pends immediately;
+//                         clear the peripheral's own flag first, then IP.
+//   0x84       IE         enable mask (R/W, resets to 0)
+//   0x88       THRESHOLD  only priorities > THRESHOLD reach the CPU
+//                         (R/W, resets to 0)
 //
 // NM32 source mapping (NM32_top.sv): 0 I2S RX, 1 I2S TX, 2 FFT, 3 IFFT,
-//   4 DMA, 5 GPIO, 6-15 unused.
-// Output: irq_valid_o/irq_id_o/irq_level_o. NM32_top.sv drives Ibex
-//   irq_external_i from irq_valid_o; the ISR reads IP to find the source.
+//   4 DMA RX, 5 DMA TX, 6 GPIO, 7 WDT, 8-15 tied to 0.
+// Output: irq_valid_o/irq_id_o/irq_level_o. NM32_top.sv feeds the CPU
+//   external interrupt from irq_valid_o; the ISR reads IP to find the source.
+//
+// AHB-Lite: hready_i is the GLOBAL HREADY (hready_in seen by all slaves,
+//   i.e. NM32_top clic_HREADY). Address-phase capture and write commit only
+//   happen when hready_i is high. hready_o is this slave's own HREADYOUT
+//   (constant 1). hready_i has no default: it MUST be connected.
 //==========================================================================
 module clic_ahb (
     input  wire        hclk,         // AHB Clock
@@ -31,6 +42,7 @@ module clic_ahb (
     input  wire        hwrite_i,     // Write Enable (1=Write, 0=Read)
     input  wire [2:0]  hsize_i,      // Transfer Size
     input  wire [31:0] hwdata_i,     // Write Data Bus
+    input  wire        hready_i,     // Global HREADY (bus-wide, from previous data phase)
     output wire        hready_o,     // Ready Status (1 = Transfer Done)
     output reg  [31:0] hrdata_o,     // Read Data Bus
     output wire        hresp_o,      // Transfer Response (0=OKAY, 1=ERROR)
@@ -66,7 +78,7 @@ module clic_ahb (
             reg_write_phase  <= 1'b0;
             reg_read_phase   <= 1'b0;
             reg_addr_latched <= 7'h0;
-        end else if (hready_o) begin
+        end else if (hready_i) begin
             // Sample control signals if a valid access is targetting this slave (2'b10 = NONSEQ)
             if (hsel_i && (htrans_i == 2'b10)) begin 
                 reg_write_phase  <= hwrite_i;
@@ -98,12 +110,12 @@ module clic_ahb (
             end
         end else begin
             // Base Priority Configurations (Offsets 0x00 to 0x3C -> Word indices 0 to 15)
-            if (reg_write_phase && (reg_addr_latched < 16)) begin
+            if (reg_write_phase && hready_i && (reg_addr_latched < 16)) begin
                 prio_reg[reg_addr_latched] <= hwdata_i[2:0];
             end
 
             // Control Registers (Fixed word indices to match 0x84 and 0x88)
-            if (reg_write_phase) begin
+            if (reg_write_phase && hready_i) begin
                 case (reg_addr_latched)
                     7'h21: ie_reg        <= hwdata_i[15:0]; // 7'h21 * 4 = 0x84 
                     7'h22: threshold_reg <= hwdata_i[2:0];  // 7'h22 * 4 = 0x88 
@@ -111,7 +123,7 @@ module clic_ahb (
             end
 
             // IP: hardware set always wins over a same-cycle software clear.
-            if (reg_write_phase && (reg_addr_latched == 7'h20)) begin
+            if (reg_write_phase && hready_i && (reg_addr_latched == 7'h20)) begin
                 // Clear only the bits software requested, but force any fresh hardware assertions to 1
                 ip_reg <= (ip_reg & hwdata_i[15:0]) | intr_src_i;
             end else begin

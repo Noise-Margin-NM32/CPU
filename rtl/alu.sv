@@ -17,6 +17,7 @@ module alu (
 
     output wire        alu_busy,
     output wire        alu_done,
+    output wire        alu_inflight,   // multi-cycle op started (halt must wait for it to finish)
     output wire [1:0]  active_unit // 2'b00 = INT, 2'b01 = MUL, 2'b10 = DIV
 );
 
@@ -43,7 +44,7 @@ module alu (
 
     // 2. Multiplier Functional Unit (2-Stage Pipeline)
     wire [31:0] mul_result;
-    wire mul_busy, mul_done;
+    wire mul_busy, mul_done, mul_inflight;
     multiplier u_multiplier (
         .clk(clk),
         .rstn(rstn),
@@ -53,12 +54,13 @@ module alu (
         .alu_op(alu_op),
         .result(mul_result),
         .busy(mul_busy),
-        .done(mul_done)
+        .done(mul_done),
+        .inflight(mul_inflight)
     );
 
     // 3. Divider Functional Unit (32-Cycle Iterative)
     wire [31:0] div_result;
-    wire div_busy, div_done;
+    wire div_busy, div_done, div_inflight;
     divider u_divider (
         .clk(clk),
         .rstn(rstn),
@@ -68,11 +70,13 @@ module alu (
         .alu_op(alu_op),
         .result(div_result),
         .busy(div_busy),
-        .done(div_done)
+        .done(div_done),
+        .inflight(div_inflight)
     );
 
     // Overall feedback signals sent to top_piplined.v
     assign alu_busy = mul_busy || div_busy;
+    assign alu_inflight = mul_inflight || div_inflight;
     assign alu_done = is_int ? 1'b1 : (mul_done || div_done);
 
     // Output Multiplexer

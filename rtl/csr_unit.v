@@ -27,7 +27,17 @@ module csr_unit (
     output wire        mstatus_mie,
     output wire        mie_meie,
     output wire [31:0] mtvec_out,
-    output wire [31:0] mepc_out
+    output wire [31:0] mepc_out,
+
+    // Debug Spec 0.13 core-side state
+    input  wire        dbg_enter,     // enter debug mode (halt), one cycle
+    input  wire [2:0]  dbg_cause,
+    input  wire [31:0] dbg_pc,        // PC to save in dpc
+    input  wire        dret_exec,
+    output wire        debug_mode,
+    output wire        dcsr_step,
+    output wire        dcsr_ebreakm,
+    output wire [31:0] dpc_out
 );
 
     // CSR Addresses
@@ -41,6 +51,25 @@ module csr_unit (
     localparam [11:0] CSR_MTVAL    = 12'h343;
     localparam [11:0] CSR_MIP      = 12'h344;
     localparam [11:0] CSR_MHARTID  = 12'hF14;
+    localparam [11:0] CSR_DCSR     = 12'h7B0;
+    localparam [11:0] CSR_DPC      = 12'h7B1;
+    localparam [11:0] CSR_DSCRATCH0 = 12'h7B2;
+    localparam [11:0] CSR_DSCRATCH1 = 12'h7B3;
+
+    // Debug CSR storage
+    reg        debug_mode_q;
+    reg        dcsr_ebreakm_q;
+    reg        dcsr_step_q;
+    reg [2:0]  dcsr_cause_q;
+    reg [31:0] dpc_q;
+    reg [31:0] dscratch0_q;
+    reg [31:0] dscratch1_q;
+    // xdebugver=4 [31:28], ebreakm [15], cause [8:6], step [2], prv=3 [1:0]
+    wire [31:0] dcsr_val = {4'd4, 12'b0, dcsr_ebreakm_q, 3'b0, 3'b0, dcsr_cause_q, 3'b0, dcsr_step_q, 2'b11};
+    assign debug_mode   = debug_mode_q;
+    assign dcsr_step    = dcsr_step_q;
+    assign dcsr_ebreakm = dcsr_ebreakm_q;
+    assign dpc_out      = dpc_q;
 
     // Machine CSR Storage
     reg        mstatus_mie_q;
@@ -75,6 +104,10 @@ module csr_unit (
             CSR_MTVAL:    csr_rdata = mtval_q;
             CSR_MIP:      csr_rdata = mip_val;
             CSR_MHARTID:  csr_rdata = 32'h0000_0000;
+            CSR_DCSR:     csr_rdata = dcsr_val;
+            CSR_DPC:      csr_rdata = dpc_q;
+            CSR_DSCRATCH0: csr_rdata = dscratch0_q;
+            CSR_DSCRATCH1: csr_rdata = dscratch1_q;
             default:      csr_rdata = 32'h0000_0000;
         endcase
     end
@@ -136,6 +169,36 @@ module csr_unit (
                     mtval_q <= csr_next_val;
                 end
                 default: ; // Read-only or unimplemented CSRs ignore writes
+            endcase
+        end
+    end
+
+    // Debug CSRs / debug-mode state (separate block: trap_enter never fires in debug mode)
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            debug_mode_q   <= 1'b0;
+            dcsr_ebreakm_q <= 1'b0;
+            dcsr_step_q    <= 1'b0;
+            dcsr_cause_q   <= 3'd0;
+            dpc_q          <= 32'h0000_0000;
+            dscratch0_q    <= 32'h0000_0000;
+            dscratch1_q    <= 32'h0000_0000;
+        end else if (dbg_enter) begin
+            debug_mode_q   <= 1'b1;
+            dcsr_cause_q   <= dbg_cause;
+            dpc_q          <= {dbg_pc[31:2], 2'b00};
+        end else if (dret_exec) begin
+            debug_mode_q   <= 1'b0;
+        end else if (csr_en && csr_we && debug_mode_q) begin
+            case (csr_addr)
+                CSR_DCSR: begin
+                    dcsr_ebreakm_q <= csr_next_val[15];
+                    dcsr_step_q    <= csr_next_val[2];
+                end
+                CSR_DPC:       dpc_q       <= {csr_next_val[31:2], 2'b00};
+                CSR_DSCRATCH0: dscratch0_q <= csr_next_val;
+                CSR_DSCRATCH1: dscratch1_q <= csr_next_val;
+                default: ;
             endcase
         end
     end

@@ -3,7 +3,14 @@
 
 module top_piplined #(
     parameter ADDR_WIDTH = 32,
-    parameter DATA_WIDTH = 32
+    parameter DATA_WIDTH = 32,
+    parameter [31:0] RESET_PC = 32'h00000000,
+    // RISC-V Debug Spec 0.13 (pulp riscv-dbg): HaltAddress = DM base + 0x800,
+    // ExceptionAddress = DM base + 0x810 (one-scratch debug ROM variant).
+    // NM32 DM base = 0x1000_0000 (see debug/rtl/nm32_debug_top.sv).
+    parameter [31:0] DM_BASE      = 32'h1000_0000,
+    parameter [31:0] DM_HALT_ADDR = DM_BASE + 32'h800,
+    parameter [31:0] DM_EXC_ADDR  = DM_BASE + 32'h810
 )(
     input  wire                   clk,
     input  wire                   rstn,
@@ -37,7 +44,13 @@ module top_piplined #(
     // =========================================================================
     // Interrupt Interface (Connected to clic_ahb.irq_valid_o)
     // =========================================================================
-    input  wire                   irq_external_i
+    input  wire                   irq_external_i,
+
+    // =========================================================================
+    // Debug Interface (riscv-dbg debug module). Tie debug_req_i low if unused.
+    // =========================================================================
+    input  wire                   debug_req_i,
+    output wire                   debug_mode_o
 );
 
     // Static AHB-Lite Instruction Port Tie-offs
@@ -59,10 +72,14 @@ module top_piplined #(
     wire        insert_bubble;
     wire        freeze_all;
     wire        stall_stage1_2;
+    wire        stall_load_use;
     wire        trap_redirect;
+    wire        halt_enter;
     wire [31:0] trap_target;
 
-    program_counter pc_inst (
+    program_counter #(
+        .RESET_PC(RESET_PC)
+    ) pc_inst (
         .clk(clk),
         .rstn(rstn),
         .en(pc_enable),
@@ -89,22 +106,26 @@ module top_piplined #(
     // IF/ID Pipeline Register
     reg [31:0] if_id_pc;
     reg [31:0] if_id_instr;
+    reg        if_id_valid;   // 1 = real fetched instruction, 0 = bubble/flush NOP
 
-    wire stall_imem = fetch_valid && !instr_hready;
+    // Any I-bus wait state holds the PC (SoC fix).
+    wire stall_imem = !instr_hready;
 
     always @(posedge clk or negedge rstn) begin
         if (!rstn) begin
-            fetch_pc     <= 32'h00000000;
+            fetch_pc     <= RESET_PC;
             fetch_valid  <= 1'b0;
             skid_instr   <= 32'h00000013;
-            skid_pc      <= 32'h00000000;
+            skid_pc      <= RESET_PC;
             skid_valid   <= 1'b0;
-            if_id_pc     <= 32'h00000000;
+            if_id_pc     <= RESET_PC;
             if_id_instr  <= 32'h00000013; // NOP (ADDI x0, x0, 0)
+            if_id_valid  <= 1'b0;
         end else if (instr_hready) begin
             if (trap_redirect) begin
                 if_id_instr <= 32'h00000013; // Flush pipeline on trap or MRET
                 if_id_pc    <= trap_target;
+                if_id_valid <= 1'b0;
                 fetch_pc    <= trap_target;
                 fetch_valid <= 1'b0;
                 skid_valid  <= 1'b0;
@@ -112,6 +133,7 @@ module top_piplined #(
                 if (branch_taken || jump) begin
                     if_id_instr <= 32'h00000013; // Flush wrong-path instruction to NOP
                     if_id_pc    <= branch_target;
+                    if_id_valid <= 1'b0;
                     fetch_pc    <= branch_target;
                     fetch_valid <= 1'b0;
                     skid_valid  <= 1'b0;
@@ -119,6 +141,7 @@ module top_piplined #(
                     // Consume skid buffer
                     if_id_instr <= skid_instr;
                     if_id_pc    <= skid_pc;
+                    if_id_valid <= 1'b1;
                     skid_valid  <= 1'b0;
                     fetch_pc    <= pc;
                     fetch_valid <= 1'b1;
@@ -126,9 +149,11 @@ module top_piplined #(
                     if (fetch_valid) begin
                         if_id_instr <= instr_hrdata;
                         if_id_pc    <= fetch_pc;
+                        if_id_valid <= 1'b1;
                     end else begin
                         if_id_instr <= 32'h00000013;
                         if_id_pc    <= pc;
+                        if_id_valid <= 1'b0;
                     end
                     fetch_pc    <= pc;
                     fetch_valid <= 1'b1;
@@ -166,7 +191,8 @@ module top_piplined #(
     wire        is_ecall;
     wire        is_ebreak;
     wire        is_mret;
-    wire        illegal_instr;
+    wire        is_dret;
+    wire        illegal_instr_cu;
 
     control_unit cu (
         .instr(if_id_instr),
@@ -188,7 +214,8 @@ module top_piplined #(
         .is_ecall(is_ecall),
         .is_ebreak(is_ebreak),
         .is_mret(is_mret),
-        .illegal_instr(illegal_instr)
+        .is_dret(is_dret),
+        .illegal_instr(illegal_instr_cu)
     );
 
     // Register File & Stage 3 Writeback Connections
@@ -247,12 +274,17 @@ module top_piplined #(
     wire        sltu_result;
     wire        alu_busy;
     wire        alu_done;
+    wire        alu_inflight;
     wire [1:0]  active_unit;
+
+    // Issue to the ALU only when stage 2 can actually issue (SoC fix).
+    // (!halt_enter: a debug halt at the very first cycle of a mul/div cancels its issue)
+    wire alu_issue_en = alu_en && !freeze_all && !stall_load_use && !stall_imem && !halt_enter;
 
     alu alu_unit (
         .clk(clk),
         .rstn(rstn),
-        .alu_en(alu_en),
+        .alu_en(alu_issue_en),
         .A(alu_A),
         .B(alu_B),
         .alu_op(alu_op),
@@ -263,6 +295,7 @@ module top_piplined #(
         .sltu_result(sltu_result),
         .alu_busy(alu_busy),
         .alu_done(alu_done),
+        .alu_inflight(alu_inflight),
         .active_unit(active_unit)
     );
 
@@ -292,13 +325,55 @@ module top_piplined #(
     wire [31:0] mtvec_out;
     wire [31:0] mepc_out;
 
-    wire trap_safe_stall = freeze_all || stall_alu_busy || stall_imem;
-    wire ext_irq_take    = mstatus_mie && mie_meie && irq_external_i;
+    wire        debug_mode;
+    wire        dcsr_step;
+    wire        dcsr_ebreakm;
+    wire [31:0] dpc_out;
+
+    // The cycle a multi-cycle mul/div completes (alu_busy already 0) must not be
+    // interrupted: the result would be discarded and the op re-issued (livelock).
+    wire alu_finishing   = alu_done && (active_unit != 2'b00);
+    wire trap_safe_stall = freeze_all || stall_alu_busy || stall_imem || alu_finishing;
+
+    // Debug-spec CSRs (0x7B0-0x7B3) and DRET are only legal in debug mode.
+    wire dbg_csr_illegal = csr_en && (csr_addr[11:2] == 10'b0111_1011_00) && !debug_mode;
+    wire dret_illegal    = is_dret && !debug_mode;
+    wire illegal_instr   = illegal_instr_cu || dbg_csr_illegal || dret_illegal;
     wire sync_trap       = is_ecall || is_ebreak || illegal_instr;
 
-    wire trap_enter      = !trap_safe_stall && (ext_irq_take || sync_trap);
-    wire mret_exec       = !trap_safe_stall && !ext_irq_take && is_mret;
-    assign trap_redirect = trap_enter || mret_exec;
+    // ---- Debug entry (halt) -------------------------------------------------
+    // Single-step: after one instruction has committed with dcsr.step=1 outside
+    // debug mode, halt at the next instruction boundary (cause = 4).
+    wire step_en = dcsr_step && !debug_mode;
+    reg  step_done;
+    wire ebreak_to_dbg = is_ebreak && dcsr_ebreakm && !debug_mode;
+    // Halt does not need to wait for alu_busy in the op's first cycle (it is cancelled
+    // via alu_issue_en); it only waits for an op that is already in flight.
+    wire halt_safe_stall = freeze_all || stall_imem || alu_inflight;
+    assign halt_enter  = !halt_safe_stall && !debug_mode &&
+                         (ebreak_to_dbg || debug_req_i || (step_en && step_done));
+    wire [2:0] halt_cause = ebreak_to_dbg ? 3'd1 :
+                            debug_req_i   ? 3'd3 : 3'd4;
+
+    // ---- Normal machine-mode traps (suppressed in debug mode / single-step) --
+    wire ext_irq_take    = mstatus_mie && mie_meie && irq_external_i && !debug_mode && !step_en;
+
+    wire trap_enter      = !trap_safe_stall && !debug_mode && !halt_enter && (ext_irq_take || sync_trap);
+    // In debug mode every exception/ebreak just jumps to the DM exception address
+    wire dbg_exc_enter   = !trap_safe_stall && debug_mode && sync_trap;
+    wire mret_exec       = !trap_safe_stall && !halt_enter && !ext_irq_take && is_mret;
+    wire dret_exec       = !trap_safe_stall && debug_mode && is_dret;
+    assign trap_redirect = trap_enter || mret_exec || halt_enter || dbg_exc_enter || dret_exec;
+
+    assign debug_mode_o  = debug_mode;
+
+    // One instruction counted as retired for single-step
+    wire step_commit = if_id_valid && !halt_enter && (trap_redirect || !stall_stage1_2);
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn)                     step_done <= 1'b0;
+        else if (halt_enter)           step_done <= 1'b0;
+        else if (step_en && step_commit) step_done <= 1'b1;
+    end
 
     wire [31:0] trap_cause = ext_irq_take ? 32'h8000_000B :
                              is_ecall     ? 32'd11 :
@@ -307,7 +382,14 @@ module top_piplined #(
 
     wire [31:0] trap_val   = (illegal_instr && !ext_irq_take) ? if_id_instr : 32'h0000_0000;
 
-    assign trap_target     = mret_exec ? mepc_out :
+    // Debug spec: an ebreak executed in Debug Mode (end of abstract command / progbuf)
+    // returns to the debug ROM (HaltAddress) without side effects; any other exception
+    // in Debug Mode goes to the exception address.
+    wire dbg_ebreak_only   = is_ebreak && !is_ecall && !illegal_instr;
+    assign trap_target     = halt_enter    ? DM_HALT_ADDR :
+                             dbg_exc_enter ? (dbg_ebreak_only ? DM_HALT_ADDR : DM_EXC_ADDR) :
+                             dret_exec     ? dpc_out :
+                             mret_exec     ? mepc_out :
                              (ext_irq_take && (mtvec_out[1:0] == 2'b01)) ? ({mtvec_out[31:2], 2'b00} + 32'd44) :
                                                                            {mtvec_out[31:2], 2'b00};
 
@@ -316,7 +398,7 @@ module top_piplined #(
     csr_unit csr_inst (
         .clk(clk),
         .rstn(rstn),
-        .csr_en(csr_en && !stall_stage1_2 && !trap_enter),
+        .csr_en(csr_en && !stall_stage1_2 && !trap_redirect),
         .csr_we(csr_we),
         .csr_op(csr_op),
         .csr_addr(csr_addr),
@@ -331,7 +413,15 @@ module top_piplined #(
         .mstatus_mie(mstatus_mie),
         .mie_meie(mie_meie),
         .mtvec_out(mtvec_out),
-        .mepc_out(mepc_out)
+        .mepc_out(mepc_out),
+        .dbg_enter(halt_enter),
+        .dbg_cause(halt_cause),
+        .dbg_pc(if_id_pc),
+        .dret_exec(dret_exec),
+        .debug_mode(debug_mode),
+        .dcsr_step(dcsr_step),
+        .dcsr_ebreakm(dcsr_ebreakm),
+        .dpc_out(dpc_out)
     );
 
     // =========================================================================
@@ -340,14 +430,14 @@ module top_piplined #(
     wire stall_alu_busy = alu_busy;
 
     // Load-Use Hazard: Instruction in Stage 2 depends on a Load currently in Stage 3
-    wire stall_load_use = (ex_mem_instr_type == 4'b0001) && (ex_mem_write_reg != 5'd0) &&
+    assign stall_load_use = (ex_mem_instr_type == 4'b0001) && (ex_mem_write_reg != 5'd0) &&
                           ((ex_mem_write_reg == reg_sel_a) || (ex_mem_write_reg == reg_sel_b));
 
     wire stall_dmem;
 
     assign freeze_all     = stall_dmem;
     assign stall_stage1_2 = freeze_all || stall_alu_busy || stall_load_use || stall_imem;
-    assign insert_bubble  = stall_alu_busy || stall_load_use || trap_redirect;
+    assign insert_bubble  = stall_alu_busy || stall_load_use || stall_imem || trap_redirect;
 
     assign pc_enable      = !stall_stage1_2;
     assign if_id_enable   = !stall_stage1_2;

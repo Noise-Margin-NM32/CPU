@@ -10,7 +10,8 @@ module divider (
     input  wire [4:0]  alu_op,       // 5'b01110=DIV, 5'b01111=DIVU, 5'b10000=REM, 5'b10001=REMU
     output reg  [31:0] result,
     output wire        busy,
-    output wire        done
+    output wire        done,
+    output wire        inflight      // op started and not yet retired (state != IDLE)
 );
 
     wire is_div_op = div_en && (alu_op >= 5'b01110 && alu_op <= 5'b10001);
@@ -37,8 +38,12 @@ module divider (
     wire div_by_zero = (B == 32'd0);
     wire overflow    = (is_signed && (A == 32'h80000000) && (B == 32'hFFFFFFFF));
 
-    assign busy = (state == D_CALC) || (state == D_IDLE && is_div_op && !div_by_zero && !overflow);
-    assign done = (state == D_DONE) || (state == D_IDLE && is_div_op && (div_by_zero || overflow));
+    // Divide-by-zero / overflow also go through D_DONE: `result` is a register
+    // written at the end of the D_IDLE cycle, so signalling done in D_IDLE
+    // would let the pipeline latch the previous division's result.
+    assign busy = (state == D_CALC) || (state == D_IDLE && is_div_op);
+    assign done = (state == D_DONE);
+    assign inflight = (state != D_IDLE);
 
     always @(posedge clk or negedge rstn) begin
         if (!rstn) begin
@@ -61,12 +66,14 @@ module divider (
                                 result <= 32'hFFFFFFFF; // DIV / DIVU -> 2^32-1
                             else
                                 result <= A;            // REM / REMU -> Dividend
+                            state <= D_DONE;
                         end else if (overflow) begin
                             // Fast 1-cycle resolution for Signed Overflow (INT_MIN / -1)
                             if (alu_op == 5'b01110)
                                 result <= 32'h80000000; // DIV -> INT_MIN
                             else
                                 result <= 32'h00000000; // REM -> 0
+                            state <= D_DONE;
                         end else begin
                             // Normal 32-cycle division
                             neg_quot <= is_signed && (A[31] ^ B[31]);
